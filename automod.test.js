@@ -369,7 +369,7 @@ describe('the shipped default list', () => {
     test(`default entry #${index} is caught with filler words`, () => {
       const [first, ...rest] = entry.term.split(' ');
       for (const [i, text] of [`${first} a little ${rest.join(' ')}`, entry.term.split(' ').join(' the ')].entries()) {
-        assert.equal(scan(text, defaults).outcome, 'reject', `filler form ${i} of entry #${index}`);
+        assert.equal(scan(text, defaults).outcome, entry.action ?? 'reject', `filler form ${i} of entry #${index}`);
       }
     });
   });
@@ -465,6 +465,10 @@ describe('the shipped default list', () => {
     'Martin babbles about his teeny weeny orchid and chess wins.',
     'Martin was left unmolested by the geese.',
     'Martin is secretly attracted to the office printer.',
+    'He walked his dog past the sheep and the puppies.',
+    'Martin fed my cat, two ponies and a very small duck.',
+    'He mated my horse in chess and then ate a hot dog.',
+    'Martin rode a donkey to the zoo to see the zoologist.',
   ];
   for (const sentence of sentences) {
     test(`ordinary sentence passes: ${sentence.slice(0, 40)}`, () => {

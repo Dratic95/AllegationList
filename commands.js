@@ -46,20 +46,31 @@ const serverOnly = (builder) =>
 const modOnly = (builder) => serverOnly(builder).setDefaultMemberPermissions(P.ManageMessages);
 
 const reply = (interaction, content) => interaction.reply({ content, flags: PRIVATE, allowedMentions: NO_MENTIONS });
+const mentionRoles = (ids) => ids.map((id) => `<@&${id}>`).join(', ');
 const percent = (fraction) => `${Math.round(fraction * 100)}%`;
 
 /**
- * The server's required role (/automod required-role). Returns the message to show a
- * member who may not use the bot, or null if they may. Admins are exempt. If the role was
- * deleted nobody has it, so the bot stays locked rather than quietly opening to everyone.
+ * Who may use the bot (/automod role-add). A member needs any one independent role, or every
+ * dependent role; with no roles set, everyone can. Returns the message to show a member who
+ * may not, or null if they may. Admins are exempt. Nobody can have a deleted role, so a
+ * deleted dependent role keeps the bot locked rather than quietly dropping a requirement.
  */
-function blockedByRequiredRole(interaction) {
-  const { requiredRoleId } = automodSettings(interaction.guildId);
-  if (!requiredRoleId || interaction.memberPermissions.has(P.Administrator)) return null;
-  if (interaction.member.roles.cache.has(requiredRoleId)) return null;
-  return interaction.guild.roles.cache.has(requiredRoleId)
-    ? `🔒 You need the <@&${requiredRoleId}> role to use this bot.`
-    : '🔒 The role needed to use this bot was deleted. Ask an admin to set a new one with `/automod required-role`.';
+function blockedByRoles(interaction) {
+  const { independentRoles, dependentRoles } = automodSettings(interaction.guildId);
+  if (!independentRoles.length && !dependentRoles.length) return null;
+  if (interaction.memberPermissions.has(P.Administrator)) return null;
+
+  const has = (id) => interaction.member.roles.cache.has(id);
+  if (independentRoles.some(has)) return null;
+  const missing = dependentRoles.filter((id) => !has(id));
+  if (dependentRoles.length && !missing.length) return null;
+
+  const exists = (id) => interaction.guild.roles.cache.has(id);
+  // With dependent roles set, those are the way in for the public; otherwise any independent one.
+  const usable = dependentRoles.length ? missing.every(exists) : independentRoles.some(exists);
+  if (!usable) return '🔒 A role needed to use this bot was deleted. Ask an admin to fix it with `/automod role-remove`.';
+  if (dependentRoles.length) return `🔒 You can't use this bot yet. You still need: ${mentionRoles(missing)}.`;
+  return `🔒 You need one of these roles to use this bot: ${mentionRoles(independentRoles.filter(exists))}.`;
 }
 
 // ---- /new allegation ------------------------------------------------------
@@ -76,7 +87,7 @@ const newCommand = {
   async execute(interaction) {
     // Backstop for the server-only registration: the bot must actually be in this server.
     if (!interaction.inCachedGuild()) return reply(interaction, 'The bot needs to be added to this server first.');
-    const blocked = blockedByRequiredRole(interaction);
+    const blocked = blockedByRoles(interaction);
     if (blocked) return reply(interaction, blocked);
 
     // A whitespace-only allegation passes Discord's "required" check, so reject it here.
@@ -153,7 +164,7 @@ const pingCommand = {
   data: serverOnly(new SlashCommandBuilder().setName('ping').setDescription('Check the bot is alive')),
   async execute(interaction) {
     if (!interaction.inCachedGuild()) return reply(interaction, 'The bot needs to be added to this server first.');
-    const blocked = blockedByRequiredRole(interaction);
+    const blocked = blockedByRoles(interaction);
     if (blocked) return reply(interaction, blocked);
     await interaction.reply({ content: 'Pinging…', allowedMentions: NO_MENTIONS });
     const sent = await interaction.fetchReply();
@@ -282,9 +293,25 @@ const automodCommand = {
     )
     .addSubcommand((sub) =>
       sub
-        .setName('required-role')
-        .setDescription('Admins only: the role members need to use the bot (leave empty to let everyone use it)')
-        .addRoleOption((o) => o.setName('role').setDescription('Members without this role are blocked')),
+        .setName('role-add')
+        .setDescription('Admins only: limit who can use the bot by role')
+        .addRoleOption((o) => o.setName('role').setDescription('The role').setRequired(true))
+        .addStringOption((o) =>
+          o
+            .setName('type')
+            .setDescription('Independent: enough on its own. Dependent: members need every dependent role')
+            .setRequired(true)
+            .addChoices(
+              { name: 'independent - this role alone is enough (e.g. mods)', value: 'independent' },
+              { name: 'dependent - everyone else needs all of these (e.g. level 15 and 18+)', value: 'dependent' },
+            ),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('role-remove')
+        .setDescription('Admins only: stop using a role to decide who can use the bot')
+        .addRoleOption((o) => o.setName('role').setDescription('The role (leave empty to clear out deleted roles)')),
     )
     .addSubcommand((sub) =>
       sub
@@ -358,6 +385,17 @@ async function saved(interaction, message) {
   await reply(interaction, `✅ ${message}`);
 }
 
+const ADMIN_NEEDED_FOR_ROLES = '⚠️ Only members with the **Administrator** permission can change which roles can use the bot.';
+
+/** One plain sentence on who can use the bot with these settings. */
+function describeAccess({ independentRoles, dependentRoles }) {
+  if (!independentRoles.length && !dependentRoles.length) return '**Everyone** can use the bot.';
+  const ways = [];
+  if (independentRoles.length) ways.push(`have ${independentRoles.length > 1 ? 'any one of ' : ''}${mentionRoles(independentRoles)}`);
+  if (dependentRoles.length) ways.push(`have ${dependentRoles.length > 1 ? 'all of ' : ''}${mentionRoles(dependentRoles)}`);
+  return `Members can use the bot if they ${ways.join(', **or** ')}. Admins always can.`;
+}
+
 const AUTOMOD_HANDLERS = {
   async status(interaction, s) {
     const counts = pendingCounts(interaction.guildId);
@@ -368,7 +406,9 @@ const AUTOMOD_HANDLERS = {
       .addFields(
         { name: 'Reject at', value: percent(s.thresholds.reject), inline: true },
         { name: 'Review at', value: percent(s.thresholds.review), inline: true },
-        { name: 'Required role', value: s.requiredRoleId ? `<@&${s.requiredRoleId}>` : 'None (everyone can use the bot)' },
+        { name: 'Independent roles (any one is enough)', value: mentionRoles(s.independentRoles) || 'None' },
+        { name: 'Dependent roles (all are needed)', value: mentionRoles(s.dependentRoles) || 'None' },
+        { name: 'Who can use the bot', value: describeAccess(s) },
         { name: 'Cooldown', value: `${s.cooldownSeconds}s`, inline: true },
         { name: 'Reject cooldown', value: `${Math.max(s.rejectCooldownSeconds, s.cooldownSeconds)}s`, inline: true },
         { name: 'Review channel', value: s.reviewChannelId ? `<#${s.reviewChannelId}>` : 'Private #allegation-review (created when first needed)' },
@@ -439,21 +479,35 @@ const AUTOMOD_HANDLERS = {
     await saved(interaction, `Automatic rejections will ${s.logRejections ? '' : 'no longer '}be logged in the review channel.`);
   },
 
-  async 'required-role'(interaction, s) {
-    if (!interaction.memberPermissions.has(P.Administrator)) {
-      return reply(interaction, '⚠️ Only members with the **Administrator** permission can change the required role.');
+  async 'role-add'(interaction, s) {
+    if (!interaction.memberPermissions.has(P.Administrator)) return reply(interaction, ADMIN_NEEDED_FOR_ROLES);
+    const role = interaction.options.getRole('role', true);
+    const type = interaction.options.getString('type', true);
+    // @everyone's id is the server's id. Using it would look like a lock but block nobody.
+    if (role.id === interaction.guildId) return reply(interaction, '⚠️ Everyone has that role, so it would not limit anything.');
+
+    const [list, other] = type === 'independent' ? ['independentRoles', 'dependentRoles'] : ['dependentRoles', 'independentRoles'];
+    if (!s[list].includes(role.id)) {
+      if (s[list].length >= LIMITS.accessRoles) {
+        return reply(interaction, `⚠️ There are already ${LIMITS.accessRoles} ${type} roles. Remove one first.`);
+      }
+      s[list] = [...s[list], role.id];
     }
+    s[other] = s[other].filter((id) => id !== role.id);
+    await saved(interaction, `${role} is now ${type === 'independent' ? 'an **independent**' : 'a **dependent**'} role.\n${describeAccess(s)}`);
+  },
+
+  async 'role-remove'(interaction, s) {
+    if (!interaction.memberPermissions.has(P.Administrator)) return reply(interaction, ADMIN_NEEDED_FOR_ROLES);
     const role = interaction.options.getRole('role');
-    if (!role) {
-      s.requiredRoleId = null;
-      return saved(interaction, 'No role is needed any more: **everyone** can use the bot.');
+    // A deleted role can't be picked in Discord, so an empty option clears those out.
+    const goes = role ? (id) => id === role.id : (id) => !interaction.guild.roles.cache.has(id);
+    if (![...s.independentRoles, ...s.dependentRoles].some(goes)) {
+      return reply(interaction, role ? `${role} isn't one of the independent or dependent roles.` : 'None of the roles have been deleted. Pick the `role` to remove.');
     }
-    // @everyone's id is the server's id. Requiring it would look like a lock but block nobody.
-    if (role.id === interaction.guildId) {
-      return reply(interaction, "⚠️ Everyone has that role. To remove the requirement, leave the role empty.");
-    }
-    s.requiredRoleId = role.id;
-    await saved(interaction, `Members now need the ${role} role to use the bot. Admins can always use it.`);
+    s.independentRoles = s.independentRoles.filter((id) => !goes(id));
+    s.dependentRoles = s.dependentRoles.filter((id) => !goes(id));
+    await saved(interaction, `${role ? `${role} was removed.` : 'Deleted roles were cleared out.'}\n${describeAccess(s)}`);
   },
 
   async cooldown(interaction, s) {

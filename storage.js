@@ -119,10 +119,12 @@ export const LIMITS = Object.freeze({
   listEntries: 500, // per server: added terms, removed terms, allowlist changes
   pending: 500, // per server: review + rejected items
   termLength: 100,
+  accessRoles: 25, // per server and kind (independent, dependent)
 });
 
 const inRange = (value, { min, max }) => typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 const intOr = (value, limits) => (Number.isInteger(value) && inRange(value, limits) ? value : limits.default);
+const roleList = (value) => (Array.isArray(value) ? [...new Set(value.filter(isSnowflake))].slice(0, LIMITS.accessRoles) : []);
 const stringList = (value) =>
   Array.isArray(value) ? value.filter((v) => typeof v === 'string' && v.length <= LIMITS.termLength).slice(0, LIMITS.listEntries) : [];
 
@@ -138,8 +140,13 @@ export function automodSettings(guildId) {
   if (typeof s.enabled !== 'boolean') s.enabled = true;
   if (!isSnowflake(s.reviewChannelId)) s.reviewChannelId = null;
   if (typeof s.logRejections !== 'boolean') s.logRejections = true;
-  // The role members need to use the bot; null = everyone can.
-  if (!isSnowflake(s.requiredRoleId)) s.requiredRoleId = null;
+  // Who can use the bot: members with any independent role, or with every dependent role.
+  // Both empty = everyone. A role is only ever in one of the two.
+  s.independentRoles = roleList(s.independentRoles);
+  s.dependentRoles = roleList(s.dependentRoles).filter((id) => !s.independentRoles.includes(id));
+  // The first version had a single required role, which is a dependent role.
+  if (isSnowflake(s.requiredRoleId) && !s.independentRoles.length && !s.dependentRoles.length) s.dependentRoles = [s.requiredRoleId];
+  delete s.requiredRoleId;
   s.cooldownSeconds = intOr(s.cooldownSeconds, LIMITS.cooldownSeconds);
   s.rejectCooldownSeconds = intOr(s.rejectCooldownSeconds, LIMITS.rejectCooldownSeconds);
 
