@@ -1,7 +1,6 @@
 # Automod — automatic allegation screening (PLAN)
 
-> Status: **built** (2026-11-17). This is the original design write-up; where the build differs, `architecture.md` describes what the code actually does and the differences are noted below.
-> `architecture.md` has the short version under "Planned: Automod"; this file is the detail.
+> Status: **built** (2026-11-17). This is the original design write-up; where the build differs, the differences are noted below.
 
 ## Goal
 
@@ -267,7 +266,7 @@ review channel deleted, user with closed DMs.
 3. Data model + `/blacklist` commands
 4. Hook into `/new allegation`: reject path only
 5. Review channel, cards, buttons, DMs
-6. Update `architecture.md` "Planned" section into the real sections
+6. Update the architecture notes' "Planned" section into the real sections
 
 ## 7. Open questions
 
