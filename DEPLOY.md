@@ -103,7 +103,22 @@ That's it: the bot now runs on the server around the clock.
 
 ## Day-to-day
 
-**Update the bot after a code change** — run the same command again:
+**Updates are automatic.** Every 5 minutes the server checks the `main` branch on GitHub. When
+something new is merged, it downloads it, runs the tests, and restarts the bot on the new
+version. If the tests fail or the bot doesn't stay running, it goes back to the old version and
+skips that one until something newer is merged. So **whatever you merge into `main` goes live**.
+
+| What | Command (on the server) |
+|---|---|
+| See what the updater did | `sudo journalctl -u allegationlist-update -n 50` |
+| Check for an update right now | `sudo systemctl start allegationlist-update` |
+| Turn automatic updates off | `sudo systemctl disable --now allegationlist-update.timer` |
+| Turn them back on | `sudo systemctl enable --now allegationlist-update.timer` |
+
+**Update by hand from your PC** — only needed to change `.env`, or when the updater itself or
+another server file in `deploy/` changes. Get the newest code first (`git pull origin main`),
+because the server goes back to `main` at its next check. This also turns automatic updates back
+on if you had turned them off. Run the same command again:
 
 ```
 deploy\deploy.cmd ubuntu@<PUBLIC IP> "%USERPROFILE%\.ssh\oracle-bot.key"
@@ -148,6 +163,9 @@ The bot comes back by itself after the reboot.
 | `/opt/allegationlist/data.json.bak-*` | Automatic backups from each update |
 | `/opt/allegationlist/.env` | The token (readable only by the service user) |
 | `/etc/systemd/system/allegationlist.service` | The service definition |
+| `/etc/systemd/system/allegationlist-update.*` | The automatic updater's service and timer |
+| `/usr/local/lib/allegationlist/auto-update.sh` | The automatic updater |
+| `/var/lib/allegationlist-update/` | Its records (installed and skipped versions) |
 
 To copy the live data back to your PC (for a backup): the bot's folder is private, so first
 make a copy you can read. On the server:

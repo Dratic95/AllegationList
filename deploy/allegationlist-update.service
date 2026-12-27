@@ -1,0 +1,14 @@
+# Runs auto-update.sh once; started by allegationlist-update.timer. See DEPLOY.md.
+#
+#   sudo journalctl -u allegationlist-update -n 50    what it did
+
+[Unit]
+Description=Update the AllegationList Discord bot from GitHub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/allegationlist/auto-update.sh
+TimeoutStartSec=15min
+PrivateTmp=true
