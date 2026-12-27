@@ -48,6 +48,20 @@ const modOnly = (builder) => serverOnly(builder).setDefaultMemberPermissions(P.M
 const reply = (interaction, content) => interaction.reply({ content, flags: PRIVATE, allowedMentions: NO_MENTIONS });
 const percent = (fraction) => `${Math.round(fraction * 100)}%`;
 
+/**
+ * The server's required role (/automod required-role). Returns the message to show a
+ * member who may not use the bot, or null if they may. Admins are exempt. If the role was
+ * deleted nobody has it, so the bot stays locked rather than quietly opening to everyone.
+ */
+function blockedByRequiredRole(interaction) {
+  const { requiredRoleId } = automodSettings(interaction.guildId);
+  if (!requiredRoleId || interaction.memberPermissions.has(P.Administrator)) return null;
+  if (interaction.member.roles.cache.has(requiredRoleId)) return null;
+  return interaction.guild.roles.cache.has(requiredRoleId)
+    ? `🔒 You need the <@&${requiredRoleId}> role to use this bot.`
+    : '🔒 The role needed to use this bot was deleted. Ask an admin to set a new one with `/automod required-role`.';
+}
+
 // ---- /new allegation ------------------------------------------------------
 
 const newCommand = {
@@ -62,6 +76,8 @@ const newCommand = {
   async execute(interaction) {
     // Backstop for the server-only registration: the bot must actually be in this server.
     if (!interaction.inCachedGuild()) return reply(interaction, 'The bot needs to be added to this server first.');
+    const blocked = blockedByRequiredRole(interaction);
+    if (blocked) return reply(interaction, blocked);
 
     // A whitespace-only allegation passes Discord's "required" check, so reject it here.
     const text = interaction.options.getString('allegation', true).trim();
@@ -137,6 +153,8 @@ const pingCommand = {
   data: serverOnly(new SlashCommandBuilder().setName('ping').setDescription('Check the bot is alive')),
   async execute(interaction) {
     if (!interaction.inCachedGuild()) return reply(interaction, 'The bot needs to be added to this server first.');
+    const blocked = blockedByRequiredRole(interaction);
+    if (blocked) return reply(interaction, blocked);
     await interaction.reply({ content: 'Pinging…', allowedMentions: NO_MENTIONS });
     const sent = await interaction.fetchReply();
     await interaction.editReply({ content: `🏓 Pong! ${sent.createdTimestamp - interaction.createdTimestamp}ms`, allowedMentions: NO_MENTIONS });
@@ -264,6 +282,12 @@ const automodCommand = {
     )
     .addSubcommand((sub) =>
       sub
+        .setName('required-role')
+        .setDescription('Admins only: the role members need to use the bot (leave empty to let everyone use it)')
+        .addRoleOption((o) => o.setName('role').setDescription('Members without this role are blocked')),
+    )
+    .addSubcommand((sub) =>
+      sub
         .setName('cooldown')
         .setDescription('How long members must wait between allegations')
         .addIntegerOption((o) =>
@@ -344,6 +368,7 @@ const AUTOMOD_HANDLERS = {
       .addFields(
         { name: 'Reject at', value: percent(s.thresholds.reject), inline: true },
         { name: 'Review at', value: percent(s.thresholds.review), inline: true },
+        { name: 'Required role', value: s.requiredRoleId ? `<@&${s.requiredRoleId}>` : 'None (everyone can use the bot)' },
         { name: 'Cooldown', value: `${s.cooldownSeconds}s`, inline: true },
         { name: 'Reject cooldown', value: `${Math.max(s.rejectCooldownSeconds, s.cooldownSeconds)}s`, inline: true },
         { name: 'Review channel', value: s.reviewChannelId ? `<#${s.reviewChannelId}>` : 'Private #allegation-review (created when first needed)' },
@@ -412,6 +437,23 @@ const AUTOMOD_HANDLERS = {
   async 'log-rejections'(interaction, s) {
     s.logRejections = interaction.options.getBoolean('enabled', true);
     await saved(interaction, `Automatic rejections will ${s.logRejections ? '' : 'no longer '}be logged in the review channel.`);
+  },
+
+  async 'required-role'(interaction, s) {
+    if (!interaction.memberPermissions.has(P.Administrator)) {
+      return reply(interaction, '⚠️ Only members with the **Administrator** permission can change the required role.');
+    }
+    const role = interaction.options.getRole('role');
+    if (!role) {
+      s.requiredRoleId = null;
+      return saved(interaction, 'No role is needed any more: **everyone** can use the bot.');
+    }
+    // @everyone's id is the server's id. Requiring it would look like a lock but block nobody.
+    if (role.id === interaction.guildId) {
+      return reply(interaction, "⚠️ Everyone has that role. To remove the requirement, leave the role empty.");
+    }
+    s.requiredRoleId = role.id;
+    await saved(interaction, `Members now need the ${role} role to use the bot. Admins can always use it.`);
   },
 
   async cooldown(interaction, s) {

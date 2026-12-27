@@ -138,6 +138,8 @@ export function automodSettings(guildId) {
   if (typeof s.enabled !== 'boolean') s.enabled = true;
   if (!isSnowflake(s.reviewChannelId)) s.reviewChannelId = null;
   if (typeof s.logRejections !== 'boolean') s.logRejections = true;
+  // The role members need to use the bot; null = everyone can.
+  if (!isSnowflake(s.requiredRoleId)) s.requiredRoleId = null;
   s.cooldownSeconds = intOr(s.cooldownSeconds, LIMITS.cooldownSeconds);
   s.rejectCooldownSeconds = intOr(s.rejectCooldownSeconds, LIMITS.rejectCooldownSeconds);
 
