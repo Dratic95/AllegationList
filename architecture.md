@@ -60,6 +60,9 @@ AllegationList/
 ├── required-role.test.js  Tests for the required-role check, with fake interactions (`npm.cmd test`)
 ├── deploy/                Running the bot 24/7 on a Linux server (see "Hosting" below)
 │   ├── setup-server.sh    Runs ON the server: installs Node.js, installs/updates the bot, starts the service
+│   ├── auto-update.sh     Runs ON the server every 5 min: installs what's new on GitHub's main, or keeps/restores the old version
+│   ├── allegationlist-update.service  systemd unit that runs auto-update.sh once
+│   ├── allegationlist-update.timer    Starts the update service every 5 minutes
 │   ├── allegationlist.service  systemd unit: start on boot, restart on crash, locked-down permissions
 │   └── deploy.cmd         Runs on this PC: packs the project, uploads it over SSH, runs setup-server.sh
 ├── DEPLOY.md              Step-by-step guide to hosting on Oracle Cloud's free tier
@@ -476,10 +479,34 @@ deploy\deploy.cmd <user@ip> <key>
                                                  → npm ci --omit=dev
                                                  → .env owned by the service user, mode 600
                                                  → install + enable + restart the service
+                                                 → install auto-update.sh + its timer
                                                systemd: allegationlist.service
                                                  node --env-file=.env index.js
                                                  Restart=always, logs → journalctl
 ```
+
+### Automatic updates
+
+```
+allegationlist-update.timer (every 5 min) → auto-update.sh
+ → ask GitHub for main's newest commit → already installed, or marked bad? → stop
+   (bot stopped by hand with systemctl? → leave it alone)
+ → download that exact commit → npm ci → npm test   (as the unprivileged bot user)
+   any of it fails → old version keeps running; a failed install or test marks the commit bad
+ → back up the code and data.json → stop the bot → swap the code (keeps .env and data.json) → start
+ → still up after 30 s without a restart? → remember the commit as installed
+   otherwise → put the old code back → old version healthy? → mark the commit bad
+```
+
+- **main is what's live.** Merging to `main` deploys it, so only merge what should run. A
+  commit marked bad is skipped until a newer one is merged. Changes deployed from the PC that
+  aren't on `main` are replaced by `main` at the next check.
+- **Downloaded code never runs as root.** The root part of `auto-update.sh` only controls the
+  service and its own records in `/var/lib/allegationlist-update`. It runs from a root-owned
+  copy in `/usr/local/lib/allegationlist`, and an update doesn't replace it or the systemd
+  units: changes to those in `deploy/` need one run of `deploy.cmd`.
+
+### Notes
 
 - **The server's data wins.** After the first deploy, `data.json` on the server is the live
   copy; deploys never overwrite it. `setup-server.sh` backs it up to

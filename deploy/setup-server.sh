@@ -11,6 +11,7 @@
 #      (data.json is only copied on the FIRST install; after that the server's copy is kept)
 #   4. installs the npm dependencies
 #   5. installs, enables and (re)starts the systemd service
+#   6. installs the automatic updater (auto-update.sh) and its 5-minute timer
 
 set -euo pipefail
 
@@ -54,6 +55,8 @@ if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 
 # --- 3. Code and data ------------------------------------------------------------------
+# Don't let an automatic update run at the same time as this.
+systemctl stop "$SERVICE-update.timer" "$SERVICE-update.service" 2>/dev/null || true
 if systemctl is-active --quiet "$SERVICE"; then
   say "Stopping the running bot"
   systemctl stop "$SERVICE"
@@ -94,6 +97,17 @@ install -m 644 "$SRC_DIR/deploy/allegationlist.service" "/etc/systemd/system/$SE
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
 systemctl restart "$SERVICE"
+
+# --- 5. Automatic updates -------------------------------------------------------------------
+say "Installing the automatic updater"
+# A root-owned copy: the one in $APP_DIR can be written by the bot's user.
+install -d -m 755 /usr/local/lib/allegationlist
+install -m 755 "$SRC_DIR/deploy/auto-update.sh" /usr/local/lib/allegationlist/auto-update.sh
+install -m 644 "$SRC_DIR/deploy/$SERVICE-update.service" "$SRC_DIR/deploy/$SERVICE-update.timer" /etc/systemd/system/
+# Forget what was installed before, so the next check compares with GitHub afresh.
+rm -rf /var/lib/allegationlist-update
+systemctl daemon-reload
+systemctl enable --now "$SERVICE-update.timer"
 
 # Give it a moment to log in, then show how it's doing.
 sleep 10
