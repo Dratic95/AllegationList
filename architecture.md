@@ -2,14 +2,14 @@
 
 > **Living document.** Update this file *before* changing code: the folder map,
 > patterns and data flows here should always match what the bot actually does.
-> Last updated: 2026-11-22
+> Last updated: 2026-12-27
 
 ## What it is
 
 A Discord bot (Node.js + discord.js v14) that keeps a **numbered list of
 "allegations" against M\*rtin, separately for every server it's in**.
 Each server gets a read-only channel, **All Of M\*rtins Allegations**, and anyone
-can add to it with `/new allegation`.
+can add to it with `/new allegation` (or only members with a certain role, if an admin sets one).
 
 Every allegation is screened by **automod** first: a certainty score decides whether
 it's posted straight away, held for moderators, or rejected. Moderators manage the
@@ -57,6 +57,7 @@ AllegationList/
 ├── storage.js             data.json load/save, per-server records and automod settings
 ├── blacklist.default.json Starter blacklist + allowlist (shipped with the bot)
 ├── automod.test.js        Unit tests for automod.js (`npm.cmd test`)
+├── required-role.test.js  Tests for the required-role check, with fake interactions (`npm.cmd test`)
 ├── deploy/                Running the bot 24/7 on a Linux server (see "Hosting" below)
 │   ├── setup-server.sh    Runs ON the server: installs Node.js, installs/updates the bot, starts the service
 │   ├── allegationlist.service  systemd unit: start on boot, restart on crash, locked-down permissions
@@ -120,6 +121,14 @@ storage.js  → automod.js (default thresholds only)
   "Reject + add word". Otherwise
   a Manage-Messages-only mod could time members out indirectly. Turning strikes off is
   always allowed, and stores nothing but "off", so harsh limits can't be planted for later.
+- **Optional required role.** An admin can pick a role with `/automod required-role`; members
+  without it can't use the member commands (`/new`, `/ping`). It is checked before anything
+  else, so a blocked attempt starts no cooldown and never reaches automod, and it applies
+  even when automod is off. Only members with **Administrator** can change it, and they are
+  exempt from it. The mod commands (`/blacklist`, `/automod`) keep their own permissions, so
+  nobody gets locked out of the settings. If the role is deleted, the commands **stay locked**
+  (and say why) until an admin picks another role or removes the requirement. Exactly that role is
+  needed: a higher role doesn't count.
 - **Buttons re-check permissions.** Review buttons and the add-word modal check
   **Manage Messages** at click time; seeing the review channel is not enough.
 - **Defer first.** Slow commands call `deferReply` before any network work, so Discord's
@@ -236,6 +245,7 @@ storage.js  → automod.js (default thresholds only)
         "reviewChannelId": null,
         "thresholds": { "reject": 0.9, "review": 0.75 },
         "logRejections": true,
+        "requiredRoleId": null,
         "cooldownSeconds": 30,
         "rejectCooldownSeconds": 30,
         "strikes": { "enabled": false, "limit": 3, "windowMinutes": 1440, "timeoutMinutes": 10 },
@@ -266,6 +276,7 @@ storage.js  → automod.js (default thresholds only)
   from the channel at startup.)
 - `pending.text` is stored because held/rejected text isn't in any public message.
 - `removed` holds *term keys* (normalised skeletons), so "Chicken" and "chicken" are one entry.
+- `requiredRoleId` is the role needed for `/new` and `/ping`; `null` means everyone can use them.
 - `added[].match` is `fuzzy`, `strict` or `anywhere`; absent means "decide by length".
 - `strikes` holds the times of each user's recent automatic rejections. A rejection log's
   `strikeAt` is the strike it added (absent if none), so an override can remove it.
@@ -331,7 +342,8 @@ guildCreate → create locked allegations channel → save its id → post intro
 
 ### 3. `/new allegation <text>`
 ```
-validate (in server, not blank) → cooldown check → start the server's cooldown (both skipped for admins) → deferReply (private)
+check the required role, if one is set (skipped for admins) → missing? → private "you need this role", stop
+ → validate (in server, not blank) → cooldown check → start the server's cooldown (both skipped for admins) → deferReply (private)
  → automod off? → accept
  → screen(): scan(text, server's compiled list, thresholds)
    accept → postAllegation() (in the server queue): channel → N = list length + 1
@@ -363,7 +375,8 @@ Missing item (already handled / expired) → private "already handled" reply
 /blacklist add|remove|allow|unallow → validate → update data.json → drop the server's
                                       compiled-list cache → log the change to the review channel
 /blacklist list                     → private .txt attachment
-/automod status|enable|thresholds|review-channel|log-rejections|cooldown|reject-cooldown|strikes|test
+/automod status|enable|thresholds|review-channel|log-rejections|required-role|cooldown|reject-cooldown|strikes|test
+                                      (required-role: Administrator only)
 ```
 
 ### 6. An allegation is deleted
