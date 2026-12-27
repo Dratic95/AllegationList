@@ -58,7 +58,6 @@ To keep it online around the clock on a free Oracle Cloud server, see
 
 | File | What's in it |
 |---|---|
-| [`architecture.md`](architecture.md) | Overview of the whole codebase: modules, design decisions, data model, data flows |
 | [`automod-plan.md`](automod-plan.md) | How the automod score works, with worked examples |
 | [`security-review.md`](security-review.md) | Findings of a bug and security review, and how each was handled |
 | [`automod.js`](automod.js) | The scorer: pure functions, no Discord code |

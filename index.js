@@ -1,5 +1,5 @@
 // index.js - entry point: checks config, registers commands, wires Discord events.
-// The real work lives in the modules imported below; architecture.md has the map.
+// The real work lives in the modules imported below.
 
 import { Client, GatewayIntentBits, Partials, Options, REST, Routes, MessageFlags, RESTJSONErrorCodes } from 'discord.js';
 import { commands } from './commands.js';

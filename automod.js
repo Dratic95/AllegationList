@@ -29,6 +29,8 @@ const SCORE = Object.freeze({
   embedded: 0.92,
   fuzzyCap: 0.94, // a misspelling on its own is never fully certain
   fuzzyFloor: 0.5, // below this a fuzzy match isn't worth reporting at all
+  censored: 0.92, // "ch*ck*n": more letters shown than hidden
+  censoredGuess: 0.8, // "ch**k**": half hidden, so it could be another word: review
 });
 
 // Endings that still count as "the same word". Checked against the collapsed
@@ -79,7 +81,7 @@ const LEET = new Map(
 const MARKS_AND_INVISIBLES = /[\p{M}\p{Cf}]/gu; // accents, zero-width chars, bidi controls
 const ASCII_LETTERS = /^[a-z]+$/;
 // One or more of ! ¡ | + not followed by a letter, digit or another leet symbol.
-const TRAILING_PUNCTUATION = /[!¡|+]+(?![\p{L}\p{N}@$€£¢])/gu;
+const TRAILING_PUNCTUATION = /[!¡|+]+(?![\p{L}\p{N}@$€£¢!¡|+])/gu;
 // Two or more digits on their own: not touching a letter, another digit or a leet symbol.
 // Single digits are left alone so spaced-out disguises ("c h 1 c k 3 n") still work.
 const PLAIN_NUMBER = /(?<![\p{L}\p{N}@$€£¢!¡|+])\d{2,}(?![\p{L}\p{N}@$€£¢!¡|+])/gu;
@@ -184,10 +186,12 @@ function compileTerm(entry) {
   // An explicit "fuzzy" can't turn on misspelling matching for phrases or very short
   // words; it would make far too many ordinary sentences match.
   const fuzzy = entry.match === 'strict' ? false : fuzzyAllowed;
-  // "Hidden inside a longer word" comes with fuzzy matching, or on request ("anywhere")
-  // for short words. Phrases span several words, so they can't hide inside one.
-  const embedded = fuzzy || (entry.match === 'anywhere' && words.length === 1);
-  return { ...base, numeric: false, fuzzy, embedded, words, joined };
+  // "Hidden inside a longer word" comes with fuzzy matching unless the entry is "whole"
+  // (an innocent longer word contains it), or on request ("anywhere") for short words.
+  // Phrases span several words, so they can't hide inside one.
+  const embedded = (fuzzy && entry.match !== 'whole') || (entry.match === 'anywhere' && words.length === 1);
+  // "gaps": filler words may sit between a phrase's words.
+  return { ...base, numeric: false, fuzzy, embedded, gaps: entry.gaps === true, words, joined };
 }
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -249,7 +253,15 @@ export function compileList({ terms = [], allowlist = [] } = {}) {
       )
     : null;
 
-  return { size: byKey.size, skipped, byJoined, byFirstWord, numeric, fuzzy, embedded, maxLength, allow };
+  // Every listed word, with and without an ending, grouped by length: what a censored
+  // word in a message might be hiding (see censoredReadings).
+  const spellings = new Set();
+  const listed = [...byKey.values()].flatMap((t) => lightNormalize(t.term).split(/[^a-z]+/));
+  for (const suffix of ['', ...SUFFIXES]) for (const word of listed) if (word.length > 1) spellings.add(word + suffix);
+  const vocabulary = new Map(); // length -> [{ word, shape }]
+  for (const word of spellings) push(vocabulary, word.length, { word, shape: word.replace(/l/g, 'i') });
+
+  return { size: byKey.size, skipped, byJoined, byFirstWord, numeric, fuzzy, embedded, maxLength, allow, vocabulary };
 }
 
 // ---- Fuzzy matching --------------------------------------------------------
@@ -365,6 +377,15 @@ const WORD_SCORES = { exact: SCORE.exact, suffix: SCORE.suffix };
 const SPACED_SCORES = { exact: SCORE.spaced, suffix: SCORE.suffix };
 const SPLIT_SCORES = { exact: SCORE.split, suffix: SCORE.splitSuffix };
 
+// Words a "gaps" phrase may skip over ("feed [a little] duck"). Kept to words that don't
+// change what the sentence says, and to a few in a row.
+const MAX_FILLERS = 3;
+const FILLERS = new Set(
+  'a an the some any his her their its my your our this that these those one two few many several other another little small young very really actual random local'
+    .split(' ')
+    .map((word) => makeToken(skeletonText(word, true)).key),
+);
+
 function scanTokens(list, tokens, consider) {
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -382,12 +403,19 @@ function scanTokens(list, tokens, consider) {
     // 2. Phrases: each word must match, the last one may have an ending.
     for (const t of list.byFirstWord.get(tok.key) ?? []) {
       const last = t.words.length - 1;
-      if (i + last >= tokens.length) continue;
       let ok = true;
       let suffixed = false;
-      for (let w = 0; w <= last && ok; w++) {
-        const cand = tokens[i + w];
+      for (let w = 0, at = i; w <= last && ok; w++, at++) {
         const word = t.words[w];
+        if (t.gaps && w > 0) {
+          // Stop early at the wanted word, in case it is itself a filler ("young").
+          for (let n = 0; n < MAX_FILLERS && FILLERS.has(tokens[at]?.key) && !tokens[at].key.startsWith(word.key); n++) at++;
+        }
+        const cand = tokens[at];
+        if (!cand) {
+          ok = false;
+          break;
+        }
         if (cand.key === word.key && runsCover(cand.runs, word.runs)) continue;
         const ending = cand.key.slice(word.key.length);
         if (w === last && cand.key.startsWith(word.key) && SUFFIXES.includes(ending) && runsCover(cand.runs, word.runs)) {
@@ -427,6 +455,104 @@ function scanTokens(list, tokens, consider) {
   }
 }
 
+// ---- Censored words --------------------------------------------------------
+
+// A word starting with a letter, possibly holding symbols that hide letters ("ch*ck*n").
+const CENSORABLE = /(?<![\p{L}\p{N}@$€])\p{L}[\p{L}\p{N}@$€*#•●∗]*/gu;
+const HIDDEN = new Set('*#•●∗');
+// Paired *italic* / **bold** markers around words, which aren't hidden letters.
+const EMPHASIS = /(?<![\p{L}\p{N}*])(\*{1,3})(?=[^\s*])([\s\S]*?\S)\1(?![\p{L}\p{N}])/gu;
+// How many different fillings of the same message get scanned, per certainty level.
+// shortcut: a message with many ambiguous censored words only has the first few
+// alternatives tried; raise this if such a message ever gets through.
+const MAX_READINGS = 8;
+
+/** The censored words in `light`, each with the listed words that fit its visible letters. */
+function findCensored(list, light) {
+  const found = [];
+  for (const { 0: match, index } of light.matchAll(CENSORABLE)) {
+    const whole = [...match];
+    const trimmed = [...whole];
+    while (HIDDEN.has(trimmed.at(-1))) trimmed.pop();
+    // Trailing symbols may be hidden letters ("ch***") or just punctuation, so both are
+    // considered.
+    const readings = [];
+    for (const chars of [whole, trimmed]) {
+      const hidden = chars.filter((c) => HIDDEN.has(c)).length;
+      const shown = chars.length - hidden;
+      if (!hidden || shown < 2) continue;
+      // A moderator can allow a censored spelling ("/blacklist allow") like any word.
+      const written = chars.join('');
+      if (list.allow && !written.replace(list.allow, '').trim()) break;
+      const shape = chars.map((c) => (HIDDEN.has(c) ? null : (LEET.get(c) ?? c).replace('l', 'i')));
+      const options = (list.vocabulary.get(chars.length) ?? [])
+        .filter((v) => shape.every((c, i) => c === null || c === v.shape[i]))
+        .map((v) => v.word);
+      if (options.length) readings.push({ index, length: written.length, options, mostlyShown: shown > hidden });
+    }
+    // The reading that shows more of the word than it hides is the better one.
+    const best = readings.find((r) => r.mostlyShown) ?? readings[0];
+    if (best) found.push(best);
+  }
+  return found;
+}
+
+/** `text` with each censored word replaced by its chosen filling. */
+function fill(text, words, picks) {
+  let out = '';
+  let from = 0;
+  words.forEach((w, i) => {
+    out += text.slice(from, w.index) + picks[i];
+    from = w.index + w.length;
+  });
+  return out + text.slice(from);
+}
+
+/**
+ * The ways a message with censored words might read, each with the highest score it may
+ * earn. Words that are mostly shown are tried on their own first, so that a half-hidden
+ * word elsewhere in the message can't lower their score.
+ */
+function censoredReadings(list, light) {
+  const text = light.replace(EMPHASIS, '$2');
+  const all = findCensored(list, text);
+  const clear = all.filter((w) => w.mostlyShown);
+  const levels = [[clear, SCORE.censored]];
+  if (all.length > clear.length) levels.push([all, SCORE.censoredGuess]);
+
+  const readings = [];
+  for (const [words, cap] of levels) {
+    if (!words.length) continue;
+    const first = words.map((w) => w.options[0]);
+    const picks = [first];
+    for (let i = 0; i < words.length && picks.length < MAX_READINGS; i++) {
+      for (const option of words[i].options.slice(1, MAX_READINGS - picks.length + 1)) picks.push(first.with(i, option));
+    }
+    for (const pick of picks) readings.push({ text: fill(text, words, pick), cap });
+  }
+  return readings;
+}
+
+// ---- Putting it together ---------------------------------------------------
+
+/** Runs every kind of match over lightly normalised text, reporting to `consider`. */
+function scanLight(list, text, consider) {
+  // Blank allowlisted words, except "allowed word + ending" when that longer form is
+  // itself on the blacklist (allowing "grape" must not also allow a listed "grapes").
+  const light = list.allow ? text.replace(list.allow, (found, ending) => (ending && isListedWord(list, found) ? found : ' ')) : text;
+
+  if (list.numeric.size) {
+    for (const [digits] of light.matchAll(/\d+/g)) {
+      const t = list.numeric.get(digits);
+      if (t) consider(t, SCORE.exact, 'exact', digits);
+    }
+  }
+
+  // Two views of the same text: "c@t" needs the symbol read as a letter, while
+  // "cat!" needs it read as punctuation. Scanning both covers either intent.
+  for (const useLeet of [true, false]) scanTokens(list, tokenize(skeletonText(light, useLeet)), consider);
+}
+
 /**
  * Scores `text` against a compiled list.
  *
@@ -435,21 +561,11 @@ function scanTokens(list, tokens, consider) {
  */
 export function scan(text, list, thresholds = DEFAULT_THRESHOLDS) {
   const tracker = createTracker();
-  let light = lightNormalize(String(text ?? '').slice(0, MAX_INPUT));
-  // Blank allowlisted words, except "allowed word + ending" when that longer form is
-  // itself on the blacklist (allowing "grape" must not also allow a listed "grapes").
-  if (list.allow) light = light.replace(list.allow, (found, ending) => (ending && isListedWord(list, found) ? found : ' '));
-
-  if (list.numeric.size) {
-    for (const [digits] of light.matchAll(/\d+/g)) {
-      const t = list.numeric.get(digits);
-      if (t) tracker.consider(t, SCORE.exact, 'exact', digits);
-    }
+  const light = lightNormalize(String(text ?? '').slice(0, MAX_INPUT));
+  scanLight(list, light, tracker.consider);
+  for (const reading of censoredReadings(list, light)) {
+    scanLight(list, reading.text, (term, score, how, found) => tracker.consider(term, Math.min(score, reading.cap), 'censored', found));
   }
-
-  // Two views of the same text: "c@t" needs the symbol read as a letter, while
-  // "cat!" needs it read as punctuation. Scanning both covers either intent.
-  for (const useLeet of [true, false]) scanTokens(list, tokenize(skeletonText(light, useLeet)), tracker.consider);
 
   const { any, reject } = tracker.best;
   if (reject && reject.score >= thresholds.reject) return { outcome: 'reject', score: reject.score, match: reject };

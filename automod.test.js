@@ -7,7 +7,9 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { compileList, scan, termKey, allowKey, DEFAULT_THRESHOLDS } from './automod.js';
 
 const list = compileList({
@@ -177,6 +179,42 @@ describe('phrases', () => {
   test('words in between break the phrase', () => assert.equal(outcome('kill the time'), 'accept'));
 });
 
+describe('"gaps" phrases', () => {
+  const l = compileList({ terms: [{ term: 'feed duck', gaps: true }, { term: 'paint young swan', gaps: true }] });
+  test('filler words may sit between the words', () => {
+    for (const text of [
+      'feed duck',
+      'feed a duck',
+      'He will feed the little ducks!',
+      'f33d a duck',
+      'feed 3 ducks',
+      'feed some very small duck',
+      'paint a young swan',
+    ]) {
+      assert.equal(outcome(text, l), 'reject', text);
+    }
+  });
+  test('other words still break the phrase', () => {
+    for (const text of ['feed my cat and duck', 'feed the hungry duck', 'duck feed', 'feed', 'feed the']) {
+      assert.equal(outcome(text, l), 'accept', text);
+    }
+  });
+  test('only a few fillers in a row are skipped', () => assert.equal(outcome('feed a a a a duck', l), 'accept'));
+  test('other phrases stay adjacent only', () => {
+    assert.equal(outcome('feed a duck', compileList({ terms: [{ term: 'feed duck' }] })), 'accept');
+  });
+});
+
+describe('"whole" terms', () => {
+  const l = compileList({ terms: [{ term: 'chicken', match: 'whole' }] });
+  test('misspellings and endings are caught', () => {
+    for (const text of ['chickens', 'Cihcken', 'c h i c k e n']) assert.equal(outcome(text, l), 'reject', text);
+  });
+  test('not found inside longer words', () => {
+    assert.equal(outcome('chickenburger', l), 'accept');
+  });
+});
+
 describe('plain numbers are not words', () => {
   // "8008" would read as "boob" in the letter view; on its own it's just a number.
   const l = compileList({ terms: [{ term: 'boob' }, { term: 'chicken' }] });
@@ -225,6 +263,74 @@ describe('thresholds and keys', () => {
   });
 });
 
+describe('symbols used as letters, two in a row', () => {
+  const l = compileList({ terms: [{ term: 'chilly' }, { term: 'butter' }] });
+  test('inside a word or before its last letter they are still letters', () => {
+    for (const text of ['chi!!y', 'chi||y', 'bu++er', 'BU++ER']) assert.equal(outcome(text, l), 'reject', text);
+  });
+  test('at the end of a word they are still punctuation', () => {
+    for (const text of ['chilly!!', 'butter|| wow', 'so chilly!+!']) assert.equal(outcome(text, l), 'reject', text);
+  });
+});
+
+describe('a server re-adding a shipped entry', () => {
+  // Entries are chosen by their options, never typed.
+  test('keeps the shipped "gaps" and "whole" options', async () => {
+    process.env.ALLEGATIONS_DATA_FILE = join(mkdtempSync(join(tmpdir(), 'automod-')), 'data.json');
+    const { screen, addTerm } = await import('./moderation.js');
+    const { terms } = JSON.parse(readFileSync(new URL('./blacklist.default.json', import.meta.url), 'utf8'));
+    const gaps = terms.find((t) => t.gaps);
+    const [first, ...rest] = gaps.term.split(' ');
+    const filled = `${first} a little ${rest.join(' ')}`;
+    addTerm('1', { term: gaps.term, action: 'reject' }, 'mod');
+    assert.equal(screen('1', filled).outcome, 'reject', 'gaps kept');
+
+    const whole = terms.find((t) => t.match === 'whole' && t.term.length >= 6);
+    const inside = `zz${whole.term}zz`;
+    addTerm('1', { term: whole.term, action: 'reject' }, 'mod');
+    assert.equal(screen('1', inside).outcome, 'accept', 'whole kept');
+    addTerm('1', { term: whole.term, action: 'reject', match: 'fuzzy' }, 'mod');
+    assert.equal(screen('1', inside).outcome, 'reject', "the mod's own match choice wins");
+  });
+});
+
+describe('censored words', () => {
+  const l = compileList({
+    terms: [{ term: 'chicken' }, { term: 'cat' }, { term: 'feed duck', gaps: true }, { term: 'gizmo', action: 'review' }],
+    allowlist: ['catz'],
+  });
+  test('mostly shown rejects, whichever symbol hides the letters', () => {
+    for (const text of ['ch*cken', 'ch**k*n', 'c#icken', 'chi•ken', 'CH*CKENS', 'ch1ck*n', 'a c*t!', '**ch*cken**', 'ch*cken.']) {
+      assert.equal(outcome(text, l), 'reject', text);
+    }
+  });
+  test('works inside phrases, fillers included', () => {
+    for (const text of ['f**d a d*ck', 'fe*d the little d*cks', 'feed a du*k']) assert.notEqual(outcome(text, l), 'accept', text);
+    assert.equal(outcome('fe*d a du*k', l), 'reject');
+  });
+  test('half hidden is only a guess, so it goes to review', () => assert.equal(outcome('ch**k**', l), 'review'));
+  test('a half-hidden word cannot lower the score of a clearer one', () => assert.equal(outcome('ch**k** and ch*cken', l), 'reject'));
+  test('review-only terms stay review only', () => assert.equal(outcome('giz*o', l), 'review'));
+  test('markdown around a whole sentence does not hide the last word', () => {
+    for (const text of ['**Martin is a ch*cken**', '*such a c*t*', '**c*t**', 'so **ch*ck**** today']) {
+      assert.equal(outcome(text, l), 'reject', text);
+    }
+    // A bolded plain word must not be read as that word plus hidden letters.
+    const tar = compileList({ terms: [{ term: 'tards' }] });
+    for (const text of ['**tar**', '**he likes tar**', '*tar* and feathers']) assert.equal(outcome(text, tar), 'accept', text);
+  });
+  test('an allowed censored spelling is left alone', () => {
+    const allowing = compileList({ terms: [{ term: 'chicken' }], allowlist: ['ch**k**'] });
+    assert.equal(outcome('a ch**k** and **ch**k**', allowing), 'accept');
+    assert.equal(outcome('ch*cken', allowing), 'reject');
+  });
+  test('one visible letter, unlisted words and markdown are left alone', () => {
+    for (const text of ['c******', '*at', 'h*llo M*rtin', '**bold** and *italic*', '5*3*2', 'C# and F#', 'chick* flick']) {
+      assert.equal(outcome(text, l), 'accept', text);
+    }
+  });
+});
+
 describe('the shipped default list', () => {
   const raw = JSON.parse(readFileSync(new URL('./blacklist.default.json', import.meta.url), 'utf8'));
   const defaults = compileList(raw);
@@ -255,6 +361,43 @@ describe('the shipped default list', () => {
         assert.ok(allowed.includes(got), `disguise ${i} of entry #${index}: ${got}`);
       }
     });
+  });
+
+  // Entries are named by index only, like above.
+  raw.terms.forEach((entry, index) => {
+    if (!entry.gaps) return;
+    test(`default entry #${index} is caught with filler words`, () => {
+      const [first, ...rest] = entry.term.split(' ');
+      for (const [i, text] of [`${first} a little ${rest.join(' ')}`, entry.term.split(' ').join(' the ')].entries()) {
+        assert.equal(scan(text, defaults).outcome, 'reject', `filler form ${i} of entry #${index}`);
+      }
+    });
+  });
+
+  // One hidden letter in the middle of the longest word must still be denied. By index only.
+  raw.terms.forEach((entry, index) => {
+    if (entry.action === 'review') return;
+    const word = entry.term.split(' ').sort((a, b) => b.length - a.length)[0];
+    if (!/^[a-z]{3,}$/.test(word)) return;
+    test(`default entry #${index} is caught when censored`, () => {
+      const censored = entry.term.replace(word, `${word[0]}*${word.slice(2)}`);
+      assert.equal(scan(censored, defaults).outcome, 'reject', `censored form of entry #${index}`);
+    });
+  });
+
+  // The mods asked for anything to do with children to be denied, even in a harmless sentence.
+  test('words for children are denied, with their plurals and compounds', () => {
+    for (const text of ['the kids', "Martin ate the kids' cookies", 'a toddler, two babies', 'his grandchildren', 'C H I L D', 'ch1ld', 'a little girl', 'k*ds']) {
+      assert.equal(scan(text, defaults).outcome, 'reject', text);
+    }
+  });
+  test('words that only look like them are not', () => {
+    for (const text of ['just kidding', 'an orchid', 'the childish Rothschild', 'a killdeer', 'he babbles', 'teeny weeny']) {
+      assert.equal(scan(text, defaults).outcome, 'accept', text);
+    }
+  });
+  test('"minor" and "juvenile" go to the mods rather than being denied', () => {
+    for (const text of ['a minor setback', 'such juvenile humour']) assert.equal(scan(text, defaults).outcome, 'review', text);
   });
 
   const sentences = [
@@ -308,6 +451,20 @@ describe('the shipped default list', () => {
     'Martin can not parallel park to save his life.',
     'He said pineapple belongs on pizza, which is a crime.',
     'He got lost in IKEA for three hours.',
+    'M*rtin said f*ck and sh*t, what a b*tch of a day.',
+    'This is **very** important and *totally* true, C# and all.',
+    'Damn, h*ll, cr*p, d*ck, p*ss, a*s, tw*t, w*nker, b*stard, pr*ck.',
+    'Martin was rapping and wrapping all night.',
+    'His favourite rapper only eats lollies.',
+    'He saw a psychotherapist in Montenegro.',
+    "Martin's japes never end.",
+    'He gets 12 cps on his mouse.',
+    'Martin groomed his dog and touched the ceiling.',
+    'A touching story about a man who lost a balloon.',
+    'He was only kidding, and a killdeer flew past the childish Rothschild.',
+    'Martin babbles about his teeny weeny orchid and chess wins.',
+    'Martin was left unmolested by the geese.',
+    'Martin is secretly attracted to the office printer.',
   ];
   for (const sentence of sentences) {
     test(`ordinary sentence passes: ${sentence.slice(0, 40)}`, () => {

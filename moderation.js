@@ -55,6 +55,10 @@ const defaults = loadDefaultList();
 // Keys are worked out once here rather than on every recompile.
 const defaultTerms = defaults.terms.map((entry) => ({ entry, key: termKey(entry.term) })).filter((t) => t.key);
 const defaultTermKeys = new Set(defaultTerms.map((t) => t.key));
+const defaultByKey = new Map(defaultTerms.map((t) => [t.key, t.entry]));
+// A server's re-add of a shipped entry changes what the mod chose; the entry's other options
+// (match, gaps) stay, or re-adding a word could quietly weaken it.
+const withShippedOptions = (entry) => ({ ...defaultByKey.get(termKey(entry.term)), ...entry });
 // `termKey` is kept too: it's how an allowed word is matched against blacklist entries.
 const defaultAllow = defaults.allowlist.map((word) => ({ word, key: allowKey(word), termKey: termKey(word) })).filter((w) => w.key);
 const defaultAllowKeys = new Set(defaultAllow.map((w) => w.key));
@@ -74,7 +78,7 @@ function compiledListFor(guildId) {
     const allowRemoved = new Set(s.allowRemoved);
     compiled = compileList({
       // Server additions come last so they override a default with the same key.
-      terms: [...defaultTerms.filter((t) => !removed.has(t.key)).map((t) => t.entry), ...s.added],
+      terms: [...defaultTerms.filter((t) => !removed.has(t.key)).map((t) => t.entry), ...s.added.map(withShippedOptions)],
       allowlist: [...defaultAllow.filter((w) => !allowRemoved.has(w.key)).map((w) => w.word), ...s.allowAdded],
     });
     compiledCache.set(guildId, compiled);
@@ -180,7 +184,7 @@ export function addTerm(guildId, { term, action, match }, byUserId) {
   const verb = wasRemoved ? 'Re-enabled' : index !== -1 || defaultTermKeys.has(key) ? 'Updated' : 'Added';
   // Say what matching the word will really get: phrases and short words never get
   // misspellings, and phrases can't be found inside a word, whatever was asked for.
-  const compiled = compileList({ terms: [entry] });
+  const compiled = compileList({ terms: [withShippedOptions(entry)] });
   const how = [compiled.fuzzy.length ? 'catches misspellings' : 'exact spellings only'];
   if (compiled.embedded.length) how.push('also inside longer words');
   const unallowed = unallow.added.length + unallow.defaults.length ? ' It was also taken off the allowlist.' : '';
